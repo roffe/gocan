@@ -101,9 +101,15 @@ type J2534 struct {
 }
 
 func New(cfg gocan.Config) (gocan.Adapter, error) {
+	// CAN_29BIT_ID only on request: a driver that does not know CAN_ID_BOTH
+	// reads it as a 29-bit only channel and drops all 11-bit traffic.
+	flags := uint32(passthru.CAN_ID_BOTH)
+	if cfg.UseExtendedID {
+		flags |= passthru.CAN_29BIT_ID
+	}
 	ma := &J2534{
 		cfg:      cfg,
-		flags:    passthru.CAN_ID_BOTH | passthru.CAN_29BIT_ID,
+		flags:    flags,
 		filters:  cfg.CANFilter,
 		calls:    make(chan func()),
 		done:     make(chan struct{}),
@@ -252,7 +258,13 @@ func (ma *J2534) open(baudRate uint32, swcan bool) error {
 		ma.emit(gocan.EventTypeInfo, fmt.Sprintf("Firmware: %s DLL: %s API: %s", firmwareVersion, dllVersion, apiVersion))
 	}
 
-	if err := ma.h.PassThruConnect(ma.deviceID, ma.protocol, ma.flags, baudRate, &ma.channelID); err != nil {
+	err = ma.h.PassThruConnect(ma.deviceID, ma.protocol, ma.flags, baudRate, &ma.channelID)
+	if err != nil && !errors.Is(err, passthru.ErrDeviceNotConnected) {
+		ma.emit(gocan.EventTypeInfo, fmt.Sprintf("PassThruConnect with CAN_ID_BOTH: %v, retrying without it", err))
+		ma.flags &^= passthru.CAN_ID_BOTH
+		err = ma.h.PassThruConnect(ma.deviceID, ma.protocol, ma.flags, baudRate, &ma.channelID)
+	}
+	if err != nil {
 		ma.h.PassThruClose(ma.deviceID)
 		ma.h.Close()
 		ma.torn = true

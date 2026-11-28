@@ -30,7 +30,7 @@ type Config struct {
 	PortBaudrate  int               // serial port baudrate in bps
 	CANRate       float64           // CAN bus rate in kbit/s
 	CANFilter     []uint32          // CAN ID filters
-	UseExtendedID bool              // use 29-bit IDs when setting up frame filters
+	UseExtendedID bool              // 29-bit IDs: frame filters, and J2534 connects with CAN_29BIT_ID
 	Debug         bool              // enable debug logging
 	Extra         map[string]string // adapter specific key/value configuration
 }

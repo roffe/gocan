@@ -15,7 +15,7 @@ uint32_t PassThruOpen(const char *name, uint32_t *id) {
 }
 uint32_t PassThruClose(uint32_t id) { return id == 7 ? 0 : 0x1A; }
 uint32_t PassThruConnect(uint32_t dev, uint32_t proto, uint32_t flags, uint32_t baud, uint32_t *ch) {
-	if (dev != 7 || proto != 5 || flags != 0x900 || baud != 500000) return 0x03;
+	if (dev != 7 || proto != 5 || flags != 0x800 || baud != 500000) return 0x03;
 	*ch = 9; return 0;
 }
 uint32_t PassThruDisconnect(uint32_t ch) { return ch == 9 ? 0 : 0x02; }

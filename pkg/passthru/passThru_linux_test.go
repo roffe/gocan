@@ -52,7 +52,7 @@ func TestFakeLibrary(t *testing.T) {
 	}
 
 	var ch uint32
-	if err := pt.PassThruConnect(7, CAN, CAN_ID_BOTH|CAN_29BIT_ID, 500000, &ch); err != nil || ch != 9 {
+	if err := pt.PassThruConnect(7, CAN, CAN_ID_BOTH, 500000, &ch); err != nil || ch != 9 {
 		t.Fatalf("Connect: ch=%d err=%v", ch, err)
 	}
 	if err := pt.PassThruConnect(1, CAN, 0, 0, &ch); !errors.Is(err, ErrInvalidProtocolID) {
