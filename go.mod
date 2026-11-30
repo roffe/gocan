@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/ebitengine/purego v0.11.3
+	github.com/gorilla/websocket v1.5.3
 	github.com/gotmc/libusb/v2 v2.6.0
 	github.com/yuin/gopher-lua v1.1.2
 	go.bug.st/serial v1.8.0
