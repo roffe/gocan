@@ -103,6 +103,7 @@ Adapters register themselves when their package is imported, from
 
 | Package        | Registers as                                     | Build tag        |
 |----------------|--------------------------------------------------|------------------|
+| `cansub`       | `CANsub` (port `<address>[@<channel>]`)          | —                |
 | `canusb`       | `CANUSB VCP`                                     | —                |
 | `combi`        | `CombiAdapter`                                    | — (cgo, libusb)  |
 | `just4trionic` | `Just4Trionic`                                    | —                |

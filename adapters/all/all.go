@@ -10,6 +10,7 @@ package all
 
 import (
 	_ "github.com/roffe/gocan/v2/adapters/canlib"
+	_ "github.com/roffe/gocan/v2/adapters/cansub"
 	_ "github.com/roffe/gocan/v2/adapters/canusb"
 	_ "github.com/roffe/gocan/v2/adapters/drewtech"
 	_ "github.com/roffe/gocan/v2/adapters/j2534"
