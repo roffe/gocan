@@ -133,8 +133,9 @@ func TestNominalTiming(t *testing.T) {
 
 // fakeDevice serves the REST calls and channel WebSocket of a CANsub.
 type fakeDevice struct {
-	version string // default apiVersion
-	noAck   bool   // never acknowledge transmitted frames (no other node on the bus)
+	version string        // default apiVersion
+	noAck   bool          // never acknowledge transmitted frames (no other node on the bus)
+	hold    chan struct{} // if set, the WebSocket sends nothing until it is closed
 
 	mu       sync.Mutex
 	requests []string
@@ -182,6 +183,9 @@ func (d *fakeDevice) serveWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.Close()
+	if d.hold != nil {
+		<-d.hold
+	}
 	// TV-11: four frames in one HDLC frame, split over two messages.
 	tv11 := []byte{0x7E, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x02, 0x02,
 		0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x03, 0x03, 0, 0, 0, 0, 0, 0, 0x01, 0x00, 0x04, 0x04, 0xD1, 0x2C, 0x1F, 0xD9, 0x7E}
@@ -254,13 +258,14 @@ func openFakePort(t *testing.T, dev *fakeDevice, cfg gocan.Config, events func(g
 }
 
 func TestOpenSendReceiveClose(t *testing.T) {
-	dev := &fakeDevice{}
+	dev := &fakeDevice{hold: make(chan struct{})}
 	bus, conns, err := openFake(t, dev, gocan.Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
 	frames := bus.SubscribeN(ctx, 8)
+	close(dev.hold)
 	for i := uint32(1); i <= 4; i++ {
 		select {
 		case f := <-frames:
