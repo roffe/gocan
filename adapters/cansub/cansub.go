@@ -9,10 +9,10 @@
 // be checked, as the device certificate names its hostnames.
 //
 // Open configures the channel over REST (bit timing from cfg.CANRate, one
-// hardware filter per cfg.CANFilter ID or accept-all) and connects the
-// channel WebSocket, which opens the CAN channel. Close sends a WebSocket
-// close; the device transmits the frames it has queued, closes the channel
-// and confirms.
+// hardware filter per cfg.CANFilter ID, or accept-all) and connects the
+// channel WebSocket, which opens the CAN channel. Send returns once the
+// device acknowledges that the frame went out on the bus. Close discards
+// frames the device could not transmit and closes the channel.
 package cansub
 
 import (
@@ -48,8 +48,13 @@ func init() {
 const (
 	apiVersion   = "05.00"
 	netTimeout   = 3 * time.Second
-	closeTimeout = 3 * time.Second
+	txAckTimeout = time.Second            // a classic frame takes at most a few ms on the bus
+	closeDrain   = 250 * time.Millisecond // before queued frames are discarded on Close
 )
+
+// keepAlive detects a dead link (pulled cable) in about 11 s: the device
+// answers no WebSocket pings, so TCP keepalive stands in for them.
+var keepAlive = net.KeepAliveConfig{Enable: true, Idle: 5 * time.Second, Interval: 2 * time.Second, Count: 3}
 
 // rootCert is the CANsub root certificate (also in the CANsub documentation).
 const rootCert = `-----BEGIN CERTIFICATE-----
@@ -72,6 +77,8 @@ var roots = func() *x509.CertPool {
 	return pool
 }()
 
+// CANsub is the adapter for one channel of a CSS Electronics CANsub, created
+// by New through gocan.Open with the "CANsub" adapter name.
 type CANsub struct {
 	cfg     gocan.Config
 	host    string // hostname or IP, with ":port" if not 443
@@ -83,11 +90,14 @@ type CANsub struct {
 	ws       *websocket.Conn
 	readDone chan struct{}
 	closing  chan struct{}
+	txAck    chan struct{} // one per transmit acknowledgement from the device
 
 	closeOnce sync.Once
 	txBuf     []byte // Send's encoded frame, reused; the Bus serializes Send
 }
 
+// New returns a CANsub adapter for cfg.Port, `<address>[@<channel>]`, with
+// the bit rate cfg.CANRate (kbit/s). It does not connect; Open does.
 func New(cfg gocan.Config) (gocan.Adapter, error) {
 	address, channel, found := strings.Cut(cfg.Port, "@")
 	if address == "" {
@@ -143,7 +153,7 @@ func (c *CANsub) Open(ctx context.Context, bus *gocan.Bus) error {
 		return fmt.Errorf("cansub: resolve %s: %w", hostname, err)
 	}
 	ipAddr := net.JoinHostPort(ips[0].String(), port)
-	dialer := &net.Dialer{Timeout: netTimeout}
+	dialer := &net.Dialer{Timeout: netTimeout, KeepAliveConfig: keepAlive}
 	dial := func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return dialer.DialContext(ctx, network, ipAddr)
 	}
@@ -154,17 +164,20 @@ func (c *CANsub) Open(ctx context.Context, bus *gocan.Bus) error {
 	}
 
 	if err := c.configure(ctx); err != nil {
+		c.http.CloseIdleConnections()
 		return err
 	}
 
 	wsDialer := websocket.Dialer{NetDialContext: dial, TLSClientConfig: tlsCfg, HandshakeTimeout: netTimeout}
 	ws, _, err := wsDialer.DialContext(ctx, fmt.Sprintf("wss://%s/api/can/%d/ws", c.host, c.channel), nil)
 	if err != nil {
+		c.http.CloseIdleConnections()
 		return fmt.Errorf("cansub: open channel %d: %w", c.channel, err)
 	}
 	c.ws = ws
 	c.readDone = make(chan struct{})
 	c.closing = make(chan struct{})
+	c.txAck = make(chan struct{}, 1)
 	bus.Emit(gocan.Event{Type: gocan.EventTypeInfo, Details: fmt.Sprintf("CANsub %s channel %d open", c.host, c.channel)})
 	go c.readLoop(ctx)
 	context.AfterFunc(ctx, func() { c.Close() })
@@ -179,8 +192,8 @@ func (c *CANsub) configure(ctx context.Context) error {
 	if err := c.api(ctx, http.MethodGet, "/version", nil, &version); err != nil {
 		return err
 	}
-	if version != apiVersion {
-		return fmt.Errorf("cansub: unsupported API version %q", version)
+	if version != apiVersion { // major.minor: the API can change between minor versions
+		return fmt.Errorf("cansub: unsupported API version %q (need %s)", version, apiVersion)
 	}
 	ch := fmt.Sprintf("/can/%d", c.channel)
 	var status struct{ State string }
@@ -229,7 +242,7 @@ func (c *CANsub) configure(ctx context.Context) error {
 		"listen_only":   false,
 		"auto_reset":    true,
 		"error_frames":  false,
-		"tx_ack_frames": false,
+		"tx_ack_frames": true, // Send waits for these
 		"timing":        c.nominal,
 		"timing_data":   dataTiming,
 	}
@@ -286,46 +299,70 @@ func (c *CANsub) readLoop(ctx context.Context) {
 			}
 			return
 		}
-		if err := dec.decode(data, c.bus.Deliver); err != nil {
+		if err := dec.decode(data, c.bus.Deliver, c.acked); err != nil {
 			c.bus.Emit(gocan.Event{Type: gocan.EventTypeWarning, Details: err.Error()})
 		}
 	}
 }
 
-// Send writes one frame to the device, which queues it for transmission.
-func (c *CANsub) Send(ctx context.Context, f gocan.Frame) error {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(netTimeout)
+// acked records a transmit acknowledgement for Send.
+func (c *CANsub) acked() {
+	select {
+	case c.txAck <- struct{}{}:
+	default:
 	}
-	c.ws.SetWriteDeadline(deadline)
-	c.txBuf = appendHDLC(c.txBuf[:0], f)
-	if err := c.ws.WriteMessage(websocket.BinaryMessage, c.txBuf); err != nil {
-		return fmt.Errorf("cansub: send: %w", err)
-	}
-	return nil
 }
 
-// Close sends a WebSocket close and waits for the device to confirm it. If
-// the device cannot transmit its queued frames within closeTimeout, it is
-// asked to discard them.
+// Send writes one frame to the device and returns once the device reports
+// it transmitted on the bus. A write failure ends the bus: the connection is
+// unusable after it.
+func (c *CANsub) Send(ctx context.Context, f gocan.Frame) error {
+	select { // drop a stale acknowledgement so we wait for this frame's
+	case <-c.txAck:
+	default:
+	}
+	c.ws.SetWriteDeadline(time.Now().Add(netTimeout))
+	c.txBuf = appendHDLC(c.txBuf[:0], f)
+	if err := c.ws.WriteMessage(websocket.BinaryMessage, c.txBuf); err != nil {
+		err = fmt.Errorf("cansub: send: %w", err)
+		c.bus.Fatal(err)
+		return err
+	}
+	timer := time.NewTimer(txAckTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.txAck:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-c.readDone:
+		return errors.New("cansub: connection closed")
+	case <-timer.C:
+		return errors.New("cansub: frame not acknowledged on the bus (no other node, or wrong bit rate?)")
+	}
+}
+
+// Close closes the channel. Send has waited for every frame that went out, so
+// frames still queued on the device after closeDrain cannot be transmitted
+// (no other node on the bus) and are discarded.
 func (c *CANsub) Close() error {
 	c.closeOnce.Do(func() {
 		if c.ws == nil {
 			return
 		}
+		defer c.http.CloseIdleConnections()
 		close(c.closing)
 		msg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 		if err := c.ws.WriteControl(websocket.CloseMessage, msg, time.Now().Add(netTimeout)); err == nil {
 			select {
 			case <-c.readDone:
-			case <-time.After(closeTimeout):
+			case <-time.After(closeDrain):
 				ctx, cancel := context.WithTimeout(context.Background(), netTimeout)
 				c.api(ctx, http.MethodDelete, fmt.Sprintf("/can/%d/ws", c.channel), nil, nil)
 				cancel()
 				select {
 				case <-c.readDone:
-				case <-time.After(closeTimeout):
+				case <-time.After(netTimeout):
 				}
 			}
 		}

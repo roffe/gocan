@@ -34,9 +34,15 @@ var dlcToLen = [16]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64}
 // appendHDLC appends f, framed as one HDLC frame, to dst. The device sets
 // the timestamp, so it is sent as zero.
 func appendHDLC(dst []byte, f gocan.Frame) []byte {
+	return appendHDLCFlags(dst, f, 0)
+}
+
+// appendHDLCFlags is appendHDLC with extra flag bits (flagTX for a transmit
+// acknowledgement, as the device sends them).
+func appendHDLCFlags(dst []byte, f gocan.Frame, extra byte) []byte {
 	var rec [headerSize + 4 + 8]byte
 	length := min(f.Length, 8)
-	flags := length
+	flags := length | extra
 	if f.Remote {
 		flags |= flagRTR
 	}
@@ -79,10 +85,13 @@ type decoder struct {
 }
 
 // decode feeds data to the decoder and calls deliver for every classic CAN
-// frame received from the bus. Frames with an invalid CRC are skipped, as
-// are error frames, transmit acknowledgements and CAN FD frames, which a
-// gocan.Frame cannot carry.
-func (d *decoder) decode(data []byte, deliver func(gocan.Frame)) error {
+// frame received from the bus, and ack (if not nil) for every transmit
+// acknowledgement. Frames with an invalid CRC are skipped, as are error
+// frames and CAN FD frames, which a gocan.Frame cannot carry.
+//
+// The closing flag stays in the buffer as the next opening flag, so a stray
+// or shared flag costs at most one frame; empty bodies are skipped.
+func (d *decoder) decode(data []byte, deliver func(gocan.Frame), ack func()) error {
 	d.buf = append(d.buf, data...)
 	var err error
 	for {
@@ -96,16 +105,18 @@ func (d *decoder) decode(data []byte, deliver func(gocan.Frame)) error {
 			d.buf = append(d.buf[:0], d.buf[start:]...)
 			return err
 		}
-		if e := d.frame(d.buf[start+1:start+1+end], deliver); e != nil {
-			err = e
+		if end > 0 {
+			if e := d.frame(d.buf[start+1:start+1+end], deliver, ack); e != nil {
+				err = e
+			}
 		}
-		d.buf = d.buf[start+end+2:]
+		d.buf = d.buf[start+1+end:]
 	}
 }
 
 var errCRC = errors.New("cansub: frame CRC mismatch")
 
-func (d *decoder) frame(body []byte, deliver func(gocan.Frame)) error {
+func (d *decoder) frame(body []byte, deliver func(gocan.Frame), ack func()) error {
 	p := d.payload[:0]
 	for i := 0; i < len(body); i++ {
 		b := body[i]
@@ -126,7 +137,7 @@ func (d *decoder) frame(body []byte, deliver func(gocan.Frame)) error {
 	}
 	p = p[:len(p)-4]
 	for len(p) > 0 {
-		n, err := record(p, deliver)
+		n, err := record(p, deliver, ack)
 		if err != nil {
 			return err
 		}
@@ -136,7 +147,7 @@ func (d *decoder) frame(body []byte, deliver func(gocan.Frame)) error {
 }
 
 // record decodes one serialized CAN frame and returns its size.
-func record(p []byte, deliver func(gocan.Frame)) (int, error) {
+func record(p []byte, deliver func(gocan.Frame), ack func()) (int, error) {
 	if len(p) < headerSize {
 		return 0, fmt.Errorf("cansub: short frame record (%d bytes)", len(p))
 	}
@@ -171,7 +182,12 @@ func record(p []byte, deliver func(gocan.Frame)) (int, error) {
 	if len(p) < n+length {
 		return 0, errors.New("cansub: truncated payload")
 	}
-	if !fd && flags&flagTX == 0 {
+	switch {
+	case flags&flagTX != 0:
+		if ack != nil {
+			ack()
+		}
+	case !fd:
 		f.Length = uint8(min(dlc, 8))
 		copy(f.Data[:], p[n:n+length])
 		deliver(f)
